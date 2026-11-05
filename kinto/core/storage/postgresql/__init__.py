@@ -1,5 +1,7 @@
 import logging
 import os
+import random
+import time
 import warnings
 from collections import defaultdict
 
@@ -12,7 +14,11 @@ from kinto.core.storage import (
     StorageBase,
     exceptions,
 )
-from kinto.core.storage.postgresql.client import create_from_config
+from kinto.core.storage.postgresql.client import (
+    PostgreSQLClient,
+    _is_timestamp_collision,
+    create_from_config,
+)
 from kinto.core.storage.postgresql.migrator import MigratorMixin
 from kinto.core.utils import COMPARISON, json
 from kinto.core.utils import sqlalchemy as sa
@@ -33,6 +39,11 @@ def _build_containment_json(field, value):
     for subfield in reversed(field.split(".")):
         obj = {subfield: obj}
     return json.dumps(obj)
+
+
+MAX_TIMESTAMP_COLLISION_RETRIES = 3
+TIMESTAMP_COLLISION_RETRY_MIN_DELAY_SECONDS = 0.001
+TIMESTAMP_COLLISION_RETRY_MAX_DELAY_SECONDS = 0.005
 
 
 class Storage(StorageBase, MigratorMixin):
@@ -370,6 +381,46 @@ class Storage(StorageBase, MigratorMixin):
         results = {r[0]: r[1] for r in rows}
         return results
 
+    def _execute_and_fetch_with_retry(
+        self,
+        query: Any,
+        placeholders: dict[str, Any],
+        fetch_method: str = "fetchone",
+        fetch_size: int | None = None,
+    ) -> tuple[Any, int]:
+        for attempt in range(MAX_TIMESTAMP_COLLISION_RETRIES):
+            try:
+                with self.client.connect() as conn:
+                    if not self.client.commit_manually:
+                        with conn.begin_nested():
+                            result = conn.execute(query, placeholders)
+                            data = (
+                                result.fetchmany(fetch_size)
+                                if fetch_method == "fetchmany"
+                                else result.fetchone()
+                            )
+                            return data, result.rowcount
+                    result = conn.execute(query, placeholders)
+                    data = (
+                        result.fetchmany(fetch_size)
+                        if fetch_method == "fetchmany"
+                        else result.fetchone()
+                    )
+                    return data, result.rowcount
+            except (sa.exc.IntegrityError, exceptions.IntegrityError) as e:
+                if _is_timestamp_collision(e) and attempt < MAX_TIMESTAMP_COLLISION_RETRIES - 1:
+                    time.sleep(
+                        random.uniform(
+                            TIMESTAMP_COLLISION_RETRY_MIN_DELAY_SECONDS,
+                            TIMESTAMP_COLLISION_RETRY_MAX_DELAY_SECONDS,
+                        )
+                        * (attempt + 1)
+                    )
+                    continue
+                logger.error(e, exc_info=True)
+                raise
+        raise exceptions.IntegrityError()  # pragma: no cover
+
     @deprecate_kwargs({"collection_id": "resource_name", "record": "obj"})
     def create(
         self,
@@ -432,9 +483,9 @@ class Storage(StorageBase, MigratorMixin):
             last_modified=obj.get(modified_field),
             data=json.dumps(query_object),
         )
-        with self.client.connect() as conn:
-            result = conn.execute(sa.text(query % safe_holders), placeholders)
-            inserted = result.fetchone()
+        inserted, _ = self._execute_and_fetch_with_retry(
+            sa.text(query % safe_holders), placeholders, "fetchone"
+        )
 
         if not inserted:
             raise exceptions.UnicityError(id_field)
@@ -508,9 +559,7 @@ class Storage(StorageBase, MigratorMixin):
             data=json.dumps(query_object),
         )
 
-        with self.client.connect() as conn:
-            result = conn.execute(sa.text(query), placeholders)
-            updated = result.fetchone()
+        updated, _ = self._execute_and_fetch_with_retry(sa.text(query), placeholders, "fetchone")
 
         obj = {**obj, id_field: object_id}
         obj[modified_field] = updated.last_modified
@@ -558,11 +607,11 @@ class Storage(StorageBase, MigratorMixin):
             deleted_data=deleted_data,
         )
 
-        with self.client.connect() as conn:
-            result = conn.execute(sa.text(query), placeholders)
-            if result.rowcount == 0:
-                raise exceptions.ObjectNotFoundError(object_id)
-            updated = result.fetchone()
+        updated, rowcount = self._execute_and_fetch_with_retry(
+            sa.text(query), placeholders, "fetchone"
+        )
+        if rowcount == 0:
+            raise exceptions.ObjectNotFoundError(object_id)
 
         obj = {}
         obj[modified_field] = updated.last_modified
@@ -671,9 +720,9 @@ class Storage(StorageBase, MigratorMixin):
 
         query = query.format_map(safeholders)
 
-        with self.client.connect() as conn:
-            result = conn.execute(sa.text(query), placeholders)
-            deleted = result.fetchmany(self._max_fetch_size)
+        deleted, _ = self._execute_and_fetch_with_retry(
+            sa.text(query), placeholders, "fetchmany", self._max_fetch_size
+        )
 
         objects = []
         for result in deleted:
