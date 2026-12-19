@@ -465,39 +465,27 @@ class Permission(PermissionBase, MigratorMixin):
         if len(object_id_list) == 0:
             return
 
-        object_ids_values = []
-        placeholders = {}
-        for i, obj_id in enumerate(object_id_list):
-            object_ids_values.append(f"(:obj_id_{i})")
-            placeholders[f"obj_id_{i}"] = obj_id.replace("*", "%")
-
-        query = """
-        WITH object_ids AS (
-          VALUES {object_ids_values}
-        )
-        DELETE FROM access_control_entries
-         USING object_ids
-         WHERE object_id LIKE column1;"""
-
-        safeholders = {"object_ids_values": ",".join(object_ids_values)}
-
-        if len(object_id_list) == 1:
-            # Optimized version for just one object ID.  This can be
-            # done using an index scan on
-            # idx_access_control_entries_object_id. The more
-            # complicated form above confuses Postgres, which chooses
-            # to do a sequential table scan rather than an index scan
-            # for each entry in object_ids, even when there's only one
-            # entry in object_ids.
-            query = """
-            DELETE FROM access_control_entries
-             WHERE object_id LIKE :obj_id_0;
-            """
-
-        query = query.format_map(safeholders)
+        # Plain IDs are matched exactly, so that Postgres uses the index on ``object_id``.
+        # Joining the table to a list of ``LIKE`` patterns cannot use it: Postgres compares
+        # every row with every pattern, a sequential scan whose cost is the size of the table
+        # times the number of IDs. Only IDs with a ``*`` wildcard need ``LIKE``.
+        exact_ids = [obj_id for obj_id in object_id_list if "*" not in obj_id]
+        patterns = [obj_id.replace("*", "%") for obj_id in object_id_list if "*" in obj_id]
 
         with self.client.connect() as conn:
-            conn.execute(sa.text(query), placeholders)
+            if exact_ids:
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM access_control_entries WHERE object_id = ANY(:object_ids)"
+                    ),
+                    {"object_ids": exact_ids},
+                )
+            for pattern in patterns:
+                # A wildcard matches many objects, and there are few of these requests.
+                conn.execute(
+                    sa.text("DELETE FROM access_control_entries WHERE object_id LIKE :pattern"),
+                    {"pattern": pattern},
+                )
 
 
 def load_from_config(config):
