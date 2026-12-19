@@ -515,6 +515,41 @@ class PermissionTest(_PermissionTestBase):
             self.permission.get_object_permissions("/url/a/id/3"), {"create": {"user4"}}
         )
 
+    def test_delete_object_permissions_matches_plain_ids_exactly(self):
+        # In a LIKE pattern an underscore matches any character; a plain ID is not a pattern.
+        self.permission.add_principal_to_ace("/url/a_b/id/1", "write", "user1")
+        self.permission.add_principal_to_ace("/url/axb/id/1", "write", "user2")
+        self.permission.add_principal_to_ace("/url/a_b/id/10", "write", "user3")
+
+        self.permission.delete_object_permissions("/url/a_b/id/1", "/url/c/id/1")
+
+        self.assertDictEqual(self.permission.get_object_permissions("/url/a_b/id/1"), {})
+        self.assertDictEqual(
+            self.permission.get_object_permissions("/url/axb/id/1"), {"write": {"user2"}}
+        )
+        self.assertDictEqual(
+            self.permission.get_object_permissions("/url/a_b/id/10"), {"write": {"user3"}}
+        )
+
+    def test_delete_object_permissions_supports_ids_and_patterns_together(self):
+        self.permission.add_principal_to_ace("/url/a/id/1", "write", "user1")
+        self.permission.add_principal_to_ace("/url/a/id/2", "write", "user2")
+        self.permission.add_principal_to_ace("/url/b/id/1", "write", "user3")
+        self.permission.add_principal_to_ace("/url/b/id/2", "write", "user4")
+        self.permission.add_principal_to_ace("/url/c/id/1", "write", "user5")
+
+        self.permission.delete_object_permissions("/url/a/id/1", "/url/b*")
+
+        self.assertDictEqual(self.permission.get_object_permissions("/url/a/id/1"), {})
+        self.assertDictEqual(
+            self.permission.get_object_permissions("/url/a/id/2"), {"write": {"user2"}}
+        )
+        self.assertDictEqual(self.permission.get_object_permissions("/url/b/id/1"), {})
+        self.assertDictEqual(self.permission.get_object_permissions("/url/b/id/2"), {})
+        self.assertDictEqual(
+            self.permission.get_object_permissions("/url/c/id/1"), {"write": {"user5"}}
+        )
+
     def test_delete_object_permissions_supports_empty_list(self):
         self.permission.delete_object_permissions()  # Not failing
 
