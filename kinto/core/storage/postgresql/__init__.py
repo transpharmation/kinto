@@ -4,6 +4,7 @@ import random
 import time
 import warnings
 from collections import defaultdict
+from typing import Any
 
 from kinto.core.decorators import deprecate_kwargs
 from kinto.core.storage import (
@@ -14,11 +15,7 @@ from kinto.core.storage import (
     StorageBase,
     exceptions,
 )
-from kinto.core.storage.postgresql.client import (
-    PostgreSQLClient,
-    _is_timestamp_collision,
-    create_from_config,
-)
+from kinto.core.storage.postgresql.client import _is_timestamp_collision, create_from_config
 from kinto.core.storage.postgresql.migrator import MigratorMixin
 from kinto.core.utils import COMPARISON, json
 from kinto.core.utils import sqlalchemy as sa
